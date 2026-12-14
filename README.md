@@ -65,9 +65,9 @@ Other buttons: **Check** (check now), **Pause/Resume**, change the interval righ
 
 ## How it works
 
-- **No tabs:** the page is loaded inside a hidden page that belongs to the extension. The site's JavaScript runs normally, so it also works on single-page apps. For sites that forbid being embedded, the extension lifts that restriction only for its own checks. If that still fails, it falls back to a background tab and the item shows "using a tab".
+- **No tabs:** the page is loaded inside a hidden page that belongs to the extension. The site's JavaScript runs normally, so it also works on single-page apps. For sites that forbid being embedded, the extension lifts that restriction only for its own checks. If that still fails, it falls back to a background tab and the item shows "using a tab". Some sites show a different layout in each case, so each kind of read is only compared with its own saved version.
 - **What is compared:** only the page text, including collapsed sections. Layout, script or image changes don't trigger an alert.
-- **Sleep or Chrome closed:** sites and baselines are saved. When Chrome opens or the computer is unlocked, every overdue site is checked right away.
+- **Sleep or Chrome closed:** sites and baselines are saved. When Chrome opens or the computer is unlocked, every overdue site is checked right away. If the computer goes to sleep in the middle of a check, that check is discarded and done again.
 - **No false alarms from half-loaded pages:** the text is only read after the page has been still for 3 seconds and no longer shows a short loading message such as "Loading..." or "Carregando dados" (up to 30 seconds). If it is still loading after that, the check counts as an error, not a change. And when a page looks different, it is read again 15 seconds later: the alert only fires if the change is still there.
 - **Log:** the last 50 checks of each site are kept, with how long each read took and how much text it found. The full page text is kept for the 10 most recent reads that differed from the saved version. The **Log** button downloads it all as a .json file.
 - **Errors** (offline, site down): never count as a change. The extension retries in 1 minute, up to 3 times, then goes back to the normal interval.

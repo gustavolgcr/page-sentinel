@@ -11,7 +11,7 @@ Page Sentinel does not collect, send or sell any data. Everything stays in your 
 Only in Chrome's local storage (`chrome.storage.local`), on your computer:
 
 - the addresses of the sites you asked it to watch and the interval for each one;
-- the text of the latest version of each site, used to detect changes;
+- the text of the latest version of each site (one for each way of reading it: hidden page or background tab), used to detect changes;
 - the time of the last check and the lines that changed;
 - a history of the last 50 checks of each site (times, results and, for the most recent ones that differed, the page text), used only by the **Log** button, which saves it as a file on your computer.
 

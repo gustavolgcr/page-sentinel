@@ -15,6 +15,8 @@ const MAX_DIFF_LINES = 30;
 const MAX_RETRIES = 3;               // extra attempts after an error, 1 min apart
 const OFFSCREEN_IDLE_MS = 20000;     // close the hidden page after this idle time
 const CONFIRM_DELAY_MS = 15000;      // wait before re-reading a page that seems changed
+const SLEEP_GAP_MS = 10000;          // a pause this long means the computer slept
+const INTERRUPTED = 'interrupted (computer slept)';
 const LOG_MAX = 50;                  // check history kept per site
 const LOG_TEXTS_MAX = 10;            // of those, how many keep the full page text
 const LOADING_LINE = /^(loading|carregando|cargando|aguarde|please wait)\b.{0,30}$/i;
@@ -45,6 +47,16 @@ function updateSite(id, mutator) {
     if (!sites[id]) return undefined;
     return mutator(sites[id]);
   });
+}
+
+// The saved version of a page, one per reading method: { frame, tab }.
+// A site can show a different layout in each, so a read is only compared with
+// the saved version from the same method.
+function savedTexts(site) {
+  if (site.textVersion !== TEXT_VERSION) return {};
+  if (site.texts) return site.texts;
+  // Up to 1.3.0 there was a single saved version, from the last method used.
+  return site.lastText != null ? { [site.method || 'frame']: site.lastText } : {};
 }
 
 // ---------- frame blocking ----------
@@ -171,12 +183,14 @@ async function runCheck(id) {
 
   await updateSite(id, (s) => { s.status = 'checking'; });
 
-  const hasBaseline = site.lastText != null && site.textVersion === TEXT_VERSION;
+  const saved = savedTexts(site);
+  const looksChanged = (r) => saved[r.method] != null && r.text !== saved[r.method];
+  const sleep = watchForSleep();
   const log = { at: Date.now(), reads: [] };
   const read = async () => {
     const started = Date.now();
     try {
-      const result = await readPage(site.url);
+      const result = await readPage(site.url, sleep);
       log.reads.push({ ...describeRead(result.text), method: result.method, loading: result.loading, ms: Date.now() - started, text: result.text });
       return result;
     } catch (e) {
@@ -189,21 +203,30 @@ async function runCheck(id) {
   let method;
   try {
     let result = await read();
-    if (hasBaseline && result.text !== site.lastText) {
+    if (looksChanged(result) && !sleep.detected()) {
       // Looks like a change. Read again before alerting, so a page that
       // loaded halfway (slow or failing server) doesn't cause a false alarm.
       await new Promise((resolve) => setTimeout(resolve, CONFIRM_DELAY_MS));
       result = await read();
     }
+    if (sleep.detected() && result.text !== saved[result.method]) throw new Error(INTERRUPTED);
     // Still showing "Loading..." after waiting: treat it as an error, unless
     // the page always shows that message (it is in the saved version too, or
     // it kept showing it through every retry).
-    const alwaysLoading = (hasBaseline && isLoadingText(site.lastText)) || (site.errorStreak || 0) >= MAX_RETRIES;
-    if (result.loading && result.text !== site.lastText && !alwaysLoading) {
+    const alwaysLoading = isLoadingText(saved[result.method]) || (site.errorStreak || 0) >= MAX_RETRIES;
+    if (result.loading && result.text !== saved[result.method] && !alwaysLoading) {
       throw new Error('The page was still loading.');
     }
     ({ text, method } = result);
   } catch (e) {
+    if (sleep.detected()) {
+      // The computer slept during the check, so what was read (or the error)
+      // can't be trusted. Discard it and check again after waking up.
+      const active = await updateSite(id, (s) => { s.status = 'idle'; return s.active; });
+      if (active) chrome.alarms.create(RETRY_PREFIX + id, { delayInMinutes: 1 });
+      await saveLog(id, { ...log, outcome: INTERRUPTED }, saved);
+      return;
+    }
     const error = String((e && e.message) || e);
     const retry = await updateSite(id, (s) => {
       s.status = 'error';
@@ -213,8 +236,10 @@ async function runCheck(id) {
       return s.active && s.intervalMin > 1 && s.errorStreak <= MAX_RETRIES;
     });
     if (retry) chrome.alarms.create(RETRY_PREFIX + id, { delayInMinutes: 1 });
-    await saveLog(id, { ...log, outcome: 'error', error }, site.lastText);
+    await saveLog(id, { ...log, outcome: 'error', error }, saved);
     return;
+  } finally {
+    sleep.stop();
   }
 
   let outcome;
@@ -223,31 +248,55 @@ async function runCheck(id) {
     s.lastError = null;
     s.errorStreak = 0;
     s.status = 'idle';
-    s.method = method;
-    if (s.lastText == null || s.textVersion !== TEXT_VERSION) {
-      // First read (or a read in a new format): becomes the baseline.
-      s.lastText = text;
-      s.textVersion = TEXT_VERSION;
+    const texts = { ...savedTexts(s) };
+    s.method = method; // only after savedTexts, which may need the old value
+    const previous = texts[method];
+    s.texts = texts;
+    s.textVersion = TEXT_VERSION;
+    delete s.lastText; // format used up to 1.3.0
+    if (previous == null) {
+      // First read with this method: becomes the baseline.
+      texts[method] = text;
       outcome = 'baseline';
       return false;
     }
-    if (s.lastText === text) {
+    if (previous === text) {
       outcome = log.reads.length > 1 ? 'change not confirmed' : 'no change';
       return false;
     }
-    const { added, removed } = diffLines(s.lastText, text);
-    s.lastText = text;
+    const { added, removed } = diffLines(previous, text);
+    texts[method] = text;
+    // The tab version is now out of date. The other way around, the hidden
+    // page's version is kept, so nothing is missed (at worst, a repeat alert).
+    if (method === 'frame') delete texts.tab;
     s.unseen = true;
     s.lastChange = { at: Date.now(), added, removed };
     outcome = 'change';
     return true;
   });
-  if (outcome) await saveLog(id, { ...log, outcome }, site.lastText);
+  if (outcome) await saveLog(id, { ...log, outcome }, saved);
 
   if (changed) {
     const updated = (await getSites())[id];
     if (updated) await alertChange(updated);
   }
+}
+
+// Detects that the computer slept: while it sleeps the timer doesn't run, so
+// the next tick comes much later than expected.
+function watchForSleep() {
+  let last = Date.now();
+  let slept = false;
+  const tick = () => {
+    const now = Date.now();
+    if (now - last > SLEEP_GAP_MS) slept = true;
+    last = now;
+  };
+  const timer = setInterval(tick, 1000);
+  return {
+    detected() { tick(); return slept; },
+    stop() { clearInterval(timer); },
+  };
 }
 
 function isLoadingText(text) {
@@ -270,12 +319,14 @@ function hashText(text) {
 // The full page text is only kept when it differs from the saved version,
 // and only for the most recent entries.
 
-async function saveLog(id, entry, baseline) {
+async function saveLog(id, entry, saved) {
   for (const r of entry.reads) {
-    if (r.text === baseline) delete r.text;
+    if (r.text === saved[r.method]) delete r.text;
   }
   const key = 'log:' + id;
   const { [key]: log = [] } = await chrome.storage.local.get(key);
+  // A closed laptop can interrupt many checks in a row: keep only the latest.
+  if (entry.outcome === INTERRUPTED && log.length && log[log.length - 1].outcome === INTERRUPTED) log.pop();
   log.push(entry);
   log.splice(0, Math.max(0, log.length - LOG_MAX));
   let withText = 0;
@@ -299,12 +350,14 @@ function diffLines(oldText, newText) {
 
 // Try without a tab; if that fails, use a background tab.
 // Returns { text, loading, method }.
-async function readPage(url) {
+async function readPage(url, sleep) {
   try {
     const { text, loading } = await readViaFrame(url);
     if (!text) throw new Error('The page loaded without any text.');
     return { text, loading, method: 'frame' };
   } catch (frameError) {
+    // It failed because the computer slept: don't open a tab for that.
+    if (sleep.detected()) throw frameError;
     // Site down or no internet: opening a tab won't help.
     try {
       await fetch(url, { cache: 'no-store' });
@@ -507,7 +560,7 @@ const handlers = {
       active: true,
       createdAt: Date.now(),
       status: 'idle',
-      lastText: null,
+      texts: {},
       textVersion: TEXT_VERSION,
       lastCheck: null,
       lastError: null,
@@ -552,7 +605,7 @@ const handlers = {
   },
 
   async resetBaseline({ id }) {
-    await updateSite(id, (s) => { s.lastText = null; s.lastChange = null; s.unseen = false; });
+    await updateSite(id, (s) => { s.texts = {}; delete s.lastText; s.lastChange = null; s.unseen = false; });
     await updateBadge();
     enqueueCheck(id);
   },
@@ -567,11 +620,12 @@ const handlers = {
     if (!site) throw new Error('Site not found.');
     const key = 'log:' + id;
     const { [key]: log = [] } = await chrome.storage.local.get(key);
-    const { lastText, ...info } = site;
+    const { lastText, texts, ...info } = site;
+    const savedVersions = Object.entries(savedTexts(site)).map(([method, text]) => ({ method, ...describeRead(text), text }));
     return {
       extension: chrome.runtime.getManifest().version,
       exportedAt: new Date().toISOString(),
-      site: { ...info, savedVersion: lastText != null ? { ...describeRead(lastText), text: lastText } : null },
+      site: { ...info, savedVersions },
       checks: log.map((e) => ({ ...e, at: new Date(e.at).toISOString() })),
     };
   },
